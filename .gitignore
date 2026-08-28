@@ -1,0 +1,4 @@
+# Build output - shipped via Releases, not committed
+FanSwitch.exe
+*.pdb
+*.zip
