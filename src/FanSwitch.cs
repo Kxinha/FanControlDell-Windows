@@ -19,9 +19,16 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Management;
+using System.Net;
+using System.Reflection;
+using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+
+[assembly: AssemblyTitle("FanSwitch")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 namespace FanSwitch
 {
@@ -33,7 +40,7 @@ namespace FanSwitch
 
         private static NotifyIcon _tray;
         private static ContextMenuStrip _menu;
-        private static ToolStripMenuItem _miStatus, _miFull, _miAuto, _miStartup, _miExit;
+        private static ToolStripMenuItem _miStatus, _miFull, _miAuto, _miStartup, _miUpdate, _miExit;
         private static Icon _icoFull, _icoAuto, _icoBusy, _icoError;
 
         private static string _cctk;
@@ -45,8 +52,16 @@ namespace FanSwitch
         private static volatile bool _quit;
 
         [STAThread]
-        private static void Main()
+        private static int Main(string[] args)
         {
+            // Headless: update the exe and leave. 0 = updated, 2 = already current, 1 = failed.
+            if (args.Length == 1 && args[0] == "--update")
+            {
+                try { return InstallUpdate() != null ? 0 : 2; }
+                catch { return 1; }
+            }
+            new Thread(CleanOldExe) { IsBackground = true }.Start();
+
             Application.EnableVisualStyles();
 
             _cctk = LocateCctk();
@@ -97,6 +112,7 @@ namespace FanSwitch
             _quit = true;
             _tray.Visible = false;
             _tray.Dispose();
+            return 0;
         }
 
         // ---------- locating cctk ----------
@@ -322,6 +338,128 @@ namespace FanSwitch
             catch { }
         }
 
+        // ---------- update ----------
+        // Downloads FanSwitch.exe from the latest GitHub release, checks it
+        // against the release's SHA256SUMS and swaps it in. Windows does not let
+        // a running exe be overwritten, but it does let it be renamed, so the
+        // old one becomes FanSwitch.exe.old and is deleted on the next start.
+
+        private const string Repo = "Kxinha/FanControlDell-Windows";
+
+        private static Version CurrentVersion
+        {
+            get
+            {
+                Version v = typeof(Program).Assembly.GetName().Version;
+                return new Version(v.Major, v.Minor, Math.Max(0, v.Build));
+            }
+        }
+
+        private sealed class UpdateClient : WebClient
+        {
+            protected override WebRequest GetWebRequest(Uri address)
+            {
+                WebRequest r = base.GetWebRequest(address);
+                r.Timeout = 60000;
+                var http = r as HttpWebRequest;
+                if (http != null) http.UserAgent = "FanSwitch-updater";
+                return r;
+            }
+        }
+
+        // Returns the installed version, or null when already up to date.
+        private static string InstallUpdate()
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            string exe = Application.ExecutablePath;
+            string fresh = exe + ".new", old = exe + ".old";
+            using (var web = new UpdateClient())
+            {
+                string json = web.DownloadString("https://api.github.com/repos/" + Repo + "/releases/latest");
+                Match m = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"v(\\d+\\.\\d+\\.\\d+)\"");
+                if (!m.Success) throw new Exception("The latest release could not be read.");
+                string latest = m.Groups[1].Value;
+                if (new Version(latest) <= CurrentVersion) return null;
+
+                string root = "https://github.com/" + Repo + "/releases/download/v" + latest + "/";
+                string sums = web.DownloadString(root + "SHA256SUMS");
+                Match h = Regex.Match(sums, "^([0-9a-fA-F]{64}) [ *]FanSwitch\\.exe\\s*$", RegexOptions.Multiline);
+                if (!h.Success) throw new Exception("The release has no checksum for FanSwitch.exe.");
+
+                byte[] data = web.DownloadData(root + "FanSwitch.exe");
+                string hash;
+                using (var sha = SHA256.Create())
+                    hash = BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "");
+                if (!hash.Equals(h.Groups[1].Value, StringComparison.OrdinalIgnoreCase))
+                    throw new Exception("The downloaded file does not match its checksum.");
+
+                File.WriteAllBytes(fresh, data);
+                if (File.Exists(old)) File.Delete(old);
+                File.Move(exe, old);
+                try { File.Move(fresh, exe); }
+                catch { File.Move(old, exe); throw; }
+                return latest;
+            }
+        }
+
+        private static void RestoreOld()
+        {
+            string exe = Application.ExecutablePath;
+            if (!File.Exists(exe + ".old")) return;
+            if (File.Exists(exe)) File.Delete(exe);
+            File.Move(exe + ".old", exe);
+        }
+
+        private static void StartUpdate()
+        {
+            lock (_lock) { if (_busy) return; }
+            _miUpdate.Enabled = false;
+            _miUpdate.Text = "Updating...";
+            new Thread(() =>
+            {
+                string installed = null, error = null;
+                try { installed = InstallUpdate(); }
+                catch (Exception e) { error = e.Message; }
+                _menu.BeginInvoke((MethodInvoker)(() => UpdateDone(installed, error)));
+            }) { IsBackground = true }.Start();
+        }
+
+        private static void UpdateDone(string installed, string error)
+        {
+            _miUpdate.Enabled = true;
+            _miUpdate.Text = "Check for updates";
+            if (error == null && installed != null)
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo(Application.ExecutablePath) { UseShellExecute = false });
+                    _quit = true;
+                    Application.Exit();
+                    return;
+                }
+                catch (Exception e)
+                {
+                    // The new file is blocked (antivirus, company policy): keep the old one.
+                    error = e.Message;
+                    try { RestoreOld(); } catch { }
+                }
+            }
+            if (error != null)
+                _tray.ShowBalloonTip(5000, "FanSwitch", "The update was not installed. " + error, ToolTipIcon.Error);
+            else
+                _tray.ShowBalloonTip(3000, "FanSwitch", "You already have the latest version (" + CurrentVersion + ").", ToolTipIcon.Info);
+        }
+
+        // The previous exe may still be closing when this one starts.
+        private static void CleanOldExe()
+        {
+            string old = Application.ExecutablePath + ".old";
+            for (int i = 0; i < 10 && File.Exists(old); i++)
+            {
+                try { File.Delete(old); } catch { Thread.Sleep(1000); }
+            }
+        }
+
         // ---------- icon ----------
 
         private static Icon BuildIcon(Color color)
@@ -374,6 +512,9 @@ namespace FanSwitch
                     ToolTipIcon.Info);
             };
 
+            _miUpdate = new ToolStripMenuItem("Check for updates");
+            _miUpdate.Click += (s, e) => StartUpdate();
+
             _miExit.Click += (s, e) => { _quit = true; Application.Exit(); };
 
             _menu = new ContextMenuStrip();
@@ -385,6 +526,7 @@ namespace FanSwitch
                 _miAuto,
                 new ToolStripSeparator(),
                 _miStartup,
+                _miUpdate,
                 new ToolStripSeparator(),
                 _miExit
             });

@@ -19,6 +19,49 @@
 #
 # ASCII only: PowerShell 5.1 reads BOM-less .ps1 as ANSI.
 
+param([switch]$Update)
+
+# --- update -------------------------------------------------------------------
+# Downloads FanSwitch.ps1 from the latest GitHub release, checks it against the
+# release's SHA256SUMS and replaces this file. Returns the new version, or
+# $null when already up to date.
+$Version = [version]'1.1.0'
+
+function Install-Update {
+    $repo = 'Kxinha/FanControlDell-Windows'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $web = @{ UseBasicParsing = $true; TimeoutSec = 60; UserAgent = 'FanSwitch-updater'; ErrorAction = 'Stop' }
+    $tag = [string](Invoke-RestMethod @web -Uri "https://api.github.com/repos/$repo/releases/latest").tag_name
+    if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw 'The latest release could not be read.' }
+    $latest = $Matches[1]
+    if ([version]$latest -le $Version) { return $null }
+
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('FanSwitch-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $root = "https://github.com/$repo/releases/download/v$latest"
+        Invoke-WebRequest @web -Uri "$root/SHA256SUMS" -OutFile (Join-Path $tmp 'SHA256SUMS') | Out-Null
+        Invoke-WebRequest @web -Uri "$root/FanSwitch.ps1" -OutFile (Join-Path $tmp 'FanSwitch.ps1') | Out-Null
+        $want = $null
+        foreach ($line in (Get-Content (Join-Path $tmp 'SHA256SUMS'))) {
+            if ($line -match '^([0-9a-fA-F]{64}) [ *]FanSwitch\.ps1\s*$') { $want = $Matches[1] }
+        }
+        if (-not $want) { throw 'The release has no checksum for FanSwitch.ps1.' }
+        $got = (Get-FileHash (Join-Path $tmp 'FanSwitch.ps1') -Algorithm SHA256).Hash
+        if ($got -ne $want) { throw 'The downloaded file does not match its checksum.' }
+        Copy-Item (Join-Path $tmp 'FanSwitch.ps1') $PSCommandPath -Force -ErrorAction Stop
+        return $latest
+    } finally {
+        Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Headless: update this file and leave. 0 = updated, 2 = already current, 1 = failed.
+if ($Update) {
+    try { if (Install-Update) { exit 0 } else { exit 2 } }
+    catch { Write-Error $_; exit 1 }
+}
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -230,6 +273,9 @@ $miStartup = New-Object System.Windows.Forms.ToolStripMenuItem
 $miStartup.Text = 'Start with Windows'
 $miStartup.Checked = Test-Startup
 
+$miUpdate = New-Object System.Windows.Forms.ToolStripMenuItem
+$miUpdate.Text = 'Check for updates'
+
 $miExit = New-Object System.Windows.Forms.ToolStripMenuItem
 $miExit.Text = 'Exit'
 
@@ -240,6 +286,7 @@ $menu.Items.AddRange(@(
     $miAuto,
     (New-Object System.Windows.Forms.ToolStripSeparator),
     $miStartup,
+    $miUpdate,
     (New-Object System.Windows.Forms.ToolStripSeparator),
     $miExit
 ))
@@ -333,6 +380,22 @@ $miStartup.Add_Click({
 $tray.Add_MouseDoubleClick({
     if     ($sync.State -eq 'Enabled')  { Request-Mode 'Disabled' }
     elseif ($sync.State -eq 'Disabled') { Request-Mode 'Enabled'  }
+})
+
+$miUpdate.Add_Click({
+    if ($sync.Busy) { return }
+    try {
+        $new = Install-Update
+        if ($new) {
+            Start-Process powershell.exe -WindowStyle Hidden -ErrorAction Stop `
+                -ArgumentList ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $ScriptPath)
+            $miExit.PerformClick()
+        } else {
+            $tray.ShowBalloonTip(3000, 'FanSwitch', "You already have the latest version ($Version).", 'Info')
+        }
+    } catch {
+        $tray.ShowBalloonTip(5000, 'FanSwitch', "The update was not installed. $($_.Exception.Message)", 'Error')
+    }
 })
 
 $miExit.Add_Click({

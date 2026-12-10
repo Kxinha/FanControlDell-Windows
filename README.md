@@ -75,6 +75,8 @@ If the `.exe` fails to start with *Access denied* and no visible error, that is 
 
 This registers a scheduled task that starts the app elevated at logon, and launches it immediately.
 
+**Updating.** Right-click the tray icon → **Check for updates**. It downloads the new version from GitHub, checks its SHA-256, replaces the file and restarts by itself. Both builds have it since 1.1.0.
+
 **Start with Windows** uses a scheduled task with `RunLevel Highest`, not a `Run` registry key. A `Run` entry would start the app without an elevated token, leaving it unable to read or write the BIOS setting.
 
 ## Build from source

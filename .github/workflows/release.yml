@@ -1,0 +1,51 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and package
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          if (-not (Select-String -Quiet -SimpleMatch "AssemblyVersion(`"$v.0`")" src/FanSwitch.cs)) { throw 'FanSwitch.cs version differs from the tag' }
+          if (-not (Select-String -Quiet -SimpleMatch "[version]'$v'" powershell/FanSwitch.ps1)) { throw 'FanSwitch.ps1 version differs from the tag' }
+          ./build.ps1
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item FanSwitch.exe, powershell/FanSwitch.ps1 dist
+          Compress-Archive -Path FanSwitch.exe, powershell, README.md, LICENSE -DestinationPath "dist/FanSwitch-v$v.zip"
+          $sums = Get-ChildItem dist -File | ForEach-Object { (Get-FileHash $_).Hash.ToLower() + '  ' + $_.Name }
+          [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS", ($sums -join "`n") + "`n")
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist -File).FullName --title "FanSwitch $($env:GITHUB_REF_NAME.TrimStart('v'))" --notes-file RELEASE_NOTES.md
+
+  # An older build updates itself from the release that was just published.
+  selfupdate:
+    needs: release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update the exe and the script
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          (Get-Content src/FanSwitch.cs -Raw).Replace("$v.0", '0.0.1.0') | Set-Content src/FanSwitch.cs
+          (Get-Content powershell/FanSwitch.ps1 -Raw).Replace("[version]'$v'", "[version]'0.0.1'") | Set-Content powershell/FanSwitch.ps1
+          ./build.ps1
+          $p = Start-Process ./FanSwitch.exe '--update' -Wait -PassThru
+          "exe: $($p.ExitCode)"; if ($p.ExitCode -ne 0) { throw 'exe did not update' }
+          $p = Start-Process ./FanSwitch.exe '--update' -Wait -PassThru
+          "exe again: $($p.ExitCode)"; if ($p.ExitCode -ne 2) { throw 'updated exe is not current' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File powershell/FanSwitch.ps1 -Update
+          "ps1: $LASTEXITCODE"; if ($LASTEXITCODE -ne 0) { throw 'ps1 did not update' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File powershell/FanSwitch.ps1 -Update
+          "ps1 again: $LASTEXITCODE"; if ($LASTEXITCODE -ne 2) { throw 'updated ps1 is not current' }
+          exit 0
